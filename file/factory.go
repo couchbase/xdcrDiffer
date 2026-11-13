@@ -79,9 +79,9 @@ func (f *Factory) InitEncryption(decryptMode bool, passphrase []byte) error {
 	}
 
 	// Calibrate iteration count for this hardware
-	iteration := encryption.CalibrateIterations(passphrase, []byte(encryption.SaltPrefix+string(salt)), encryption.KeyLen, encryption.CalibrationBudget, encryption.TargetDerivationTime)
-	if iteration == 0 {
-		return fmt.Errorf("calibration returned 0 iterations")
+	iteration, err := encryption.CalibrateIterations(passphrase, []byte(encryption.SaltPrefix+string(salt)), encryption.KeyLen, encryption.CalibrationBudget, encryption.TargetDerivationTime)
+	if err != nil {
+		return fmt.Errorf("failed to calibrate key derivation: %w", err)
 	}
 
 	// Quantize iteration count to a value that can be exactly represented in the header.
@@ -90,13 +90,16 @@ func (f *Factory) InitEncryption(decryptMode bool, passphrase []byte) error {
 	iteration = quantizeIterationCount(iteration)
 
 	// Derive key from passphrase
-	key := encryption.DeriveKeyPBKDF2(passphrase, []byte(encryption.SaltPrefix+string(salt)), iteration, encryption.KeyLen)
-
-	// Create session encryptor
-	encryptor, err := encryption.NewAES256GCMEncryptor(key)
+	key, err := encryption.DeriveKeyPBKDF2(passphrase, []byte(encryption.SaltPrefix+string(salt)), iteration, encryption.KeyLen)
 	if err != nil {
-		// Zero the key on failure
-		utils.ZeroBytes(key)
+		return fmt.Errorf("failed to derive key: %w", err)
+	}
+
+	// Create session encryptor. The encryptor holds its own copy of the key schedule,
+	// so the raw key is zeroed once it is no longer needed.
+	encryptor, err := encryption.NewAES256GCMEncryptor(key)
+	utils.ZeroBytes(key)
+	if err != nil {
 		return fmt.Errorf("failed to create encryptor: %w", err)
 	}
 
@@ -263,12 +266,15 @@ func (f *Factory) deriveAndCacheEncryptor(salt []byte, iteration uint64) (*encry
 	defer zeroBytes()
 
 	// Derive key
-	key := encryption.DeriveKeyPBKDF2(passphrase, []byte(encryption.SaltPrefix+string(salt)), int(iteration), encryption.KeyLen)
-
-	// Create encryptor
-	enc, err := encryption.NewAES256GCMEncryptor(key)
+	key, err := encryption.DeriveKeyPBKDF2(passphrase, []byte(encryption.SaltPrefix+string(salt)), int(iteration), encryption.KeyLen)
 	if err != nil {
-		utils.ZeroBytes(key)
+		return nil, fmt.Errorf("failed to derive key: %w", err)
+	}
+
+	// Create encryptor. The raw key is zeroed once the cipher has been set up.
+	enc, err := encryption.NewAES256GCMEncryptor(key)
+	utils.ZeroBytes(key)
+	if err != nil {
 		return nil, fmt.Errorf("failed to create encryptor: %w", err)
 	}
 

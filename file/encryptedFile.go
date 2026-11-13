@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/couchbase/xdcrDiffer/encryption"
 )
@@ -66,8 +67,17 @@ func (d *decryptBuffer) append(data []byte) {
 
 var _ File = (*EncryptedFile)(nil)
 
-// Write encrypts data and writes it to the file.
-// Format: [4-byte length][nonce+ciphertext]
+// chunkLenPrefixSize is the size of the big-endian uint32 length prefix before each chunk.
+const chunkLenPrefixSize = 4
+
+// Write encrypts data and writes it to the file as one chunk.
+// Format: [4-byte big-endian length][nonce || ciphertext || tag]
+//
+// The length prefix and the encrypted chunk are assembled in one buffer, allocated per call,
+// and written with a single write call: the prefix is reserved first, Encrypt appends the
+// encrypted chunk after it, and the prefix is then filled in. Writers are serialized, so a
+// chunk's prefix can never be separated from its data by a concurrent writer. The on-disk
+// format is unchanged.
 func (e *EncryptedFile) Write(data []byte) (int, error) {
 	if e.mode != WriteMode {
 		return 0, fmt.Errorf("file not opened for writing")
@@ -79,30 +89,33 @@ func (e *EncryptedFile) Write(data []byte) (int, error) {
 		return 0, fmt.Errorf("file descriptor is nil")
 	}
 
-	cipherTextWithNonce, nonce, err := e.encryptor.Encrypt(data)
+	overhead := e.encryptor.Overhead()
+	// The chunk length must fit in the uint32 prefix.
+	if uint64(len(data))+uint64(overhead) > math.MaxUint32 {
+		return 0, fmt.Errorf("write of %d bytes exceeds the maximum chunk size", len(data))
+	}
+
+	// Reserve the length prefix, then let Encrypt append nonce || ciphertext || tag after it.
+	// The capacity covers the whole chunk, so Encrypt does not reallocate.
+	buf := make([]byte, chunkLenPrefixSize, chunkLenPrefixSize+len(data)+overhead)
+	buf, err := e.encryptor.Encrypt(buf, data)
 	if err != nil {
 		return 0, err
 	}
-	if nonce == nil {
-		return 0, fmt.Errorf("encryption returned nil nonce")
+	binary.BigEndian.PutUint32(buf[:chunkLenPrefixSize], uint32(len(buf)-chunkLenPrefixSize))
+
+	// Encryption above needs no lock (the AEAD is safe for concurrent use); only the write
+	// itself is serialized.
+	e.mtx.Lock()
+	n, err := e.file.Write(buf)
+	e.mtx.Unlock()
+
+	if err != nil {
+		return 0, fmt.Errorf("failed to write encrypted chunk: %w", err)
 	}
-
-	// Write length as uint32 big endian
-	var lenBuf [4]byte
-	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(cipherTextWithNonce)))
-
-	if n, err := e.file.Write(lenBuf[:]); err != nil {
-		return 0, fmt.Errorf("failed to write length: %w", err)
-	} else if n != 4 {
-		return 0, fmt.Errorf("incomplete write of length: %d/4", n)
+	if n != len(buf) {
+		return 0, fmt.Errorf("incomplete write of encrypted chunk: %d/%d", n, len(buf))
 	}
-
-	if n, err := e.file.Write(cipherTextWithNonce); err != nil {
-		return 0, fmt.Errorf("failed to write ciphertext: %w", err)
-	} else if n != len(cipherTextWithNonce) {
-		return 0, fmt.Errorf("incomplete write of ciphertext: %d/%d", n, len(cipherTextWithNonce))
-	}
-
 	return len(data), nil
 }
 
@@ -164,34 +177,52 @@ func (e *EncryptedFile) readNextChunk() ([]byte, error) {
 		return nil, err
 	}
 
+	// Validate the length prefix before allocating for it. It comes from the file, so a
+	// corrupted or truncated file could otherwise make us allocate up to 4 GiB.
+	dataLen := int64(binary.BigEndian.Uint32(lenBuf[:]))
+	// A chunk must hold at least a nonce and a tag.
+	if overhead := int64(e.encryptor.Overhead()); dataLen < overhead {
+		return nil, fmt.Errorf("encrypted chunk too short: %d < %d", dataLen, overhead)
+	}
+	// A chunk cannot extend past the end of the file.
+	remaining, err := e.remainingBytes()
+	if err != nil {
+		return nil, err
+	}
+	if dataLen > remaining {
+		return nil, fmt.Errorf("encrypted chunk length %d exceeds remaining file size %d", dataLen, remaining)
+	}
+
 	// Read nonce+ciphertext
-	dataLen := binary.BigEndian.Uint32(lenBuf[:])
 	data := make([]byte, dataLen)
 	if n, err := io.ReadFull(e.file, data); err != nil {
 		return nil, fmt.Errorf("read ciphertext error: %w", err)
-	} else if n != int(dataLen) {
+	} else if int64(n) != dataLen {
 		return nil, fmt.Errorf("incomplete ciphertext read: %d/%d", n, dataLen)
 	}
 
-	// Split nonce (12 bytes for GCM) and ciphertext
-	if len(data) < 12 {
-		return nil, fmt.Errorf("data too short for nonce: %d < 12", len(data))
-	}
-	nonce := data[:12]
-	ciphertext := data[12:]
-
-	// Ciphertext must include auth tag (16 bytes)
-	if len(ciphertext) < 16 {
-		return nil, fmt.Errorf("ciphertext too short: %d < 16", len(ciphertext))
-	}
-
-	// Decrypt
-	plaintext, err := e.encryptor.Decrypt(ciphertext, nonce, nil)
+	// Decrypt: data is laid out as nonce || ciphertext || tag, the same layout that was
+	// written before MB-75327, so older files read through this path unchanged.
+	plaintext, err := e.encryptor.Decrypt(data, nil)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt error: %w", err)
 	}
 
 	return plaintext, nil
+}
+
+// remainingBytes returns the number of bytes between the current read offset and the end
+// of the file.
+func (e *EncryptedFile) remainingBytes() (int64, error) {
+	pos, err := e.file.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get read offset: %w", err)
+	}
+	stat, err := e.file.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("failed to stat file: %w", err)
+	}
+	return stat.Size() - pos, nil
 }
 
 // ReadAll reads and decrypts the entire file, returning all contents at once.

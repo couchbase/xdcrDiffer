@@ -2,6 +2,7 @@ package dcp
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"math"
@@ -371,7 +372,7 @@ func (cm *CheckpointManager) getStatsWithRetry() (map[string]map[string]string, 
 				}
 				if len(errMap) > 0 {
 					cm.logger.Errorf("Errors map for stats: %v", errMap)
-					err = fmt.Errorf(xdcrBase.FlattenErrorMap(errMap))
+					err = errors.New(xdcrBase.FlattenErrorMap(errMap))
 				}
 				// Make sure we get all the vbuuid and seqno
 				vbuuidMap := make(map[uint16]uint64)
